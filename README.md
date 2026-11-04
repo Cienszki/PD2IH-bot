@@ -12,7 +12,7 @@ Ogłoszenia "LFG" dla Dota 2.
 - Wątki usuwane 24 h po zamknięciu ogłoszenia.
 
 ### Oracle (`/podsumowanie`)
-Podsumowanie czatu generowane przez Gemini (opcje: liczba dni, kanał, styl, użytkownik). Bot zapisuje wiadomości z kanałów z `ALLOWED_CHANNELS` do lokalnej bazy SQLite (`chat_history.db`).
+Podsumowanie czatu generowane przez Gemini (opcje: liczba dni, kanał, styl, użytkownik). Dodatkowo bot odpowiada z sensem na @mention na śledzonych kanałach, na podstawie ostatnich ~25 wiadomości. Bot zapisuje wiadomości z kanałów z `ALLOWED_CHANNELS` do lokalnej bazy SQLite (`chat_history.db`).
 
 ### Feedback (`/feedback`)
 Embed z przyciskiem "Napisz do nas" → formularz (max 1000 znaków). Zgłoszenie trafia na prywatny kanał administratorski jako wątek z oznaczeniem adminów.

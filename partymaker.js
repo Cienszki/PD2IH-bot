@@ -163,6 +163,7 @@ client.on(Events.MessageCreate, async (message) => {
     return;
   }
   oracle.trackMessage(message);
+  oracle.handleMention(message);
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
