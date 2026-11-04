@@ -197,6 +197,101 @@ const MENTION_SYSTEM_PROMPT =
   '- Treści edgy (mocne żarty, czarny humor, przekleństwa) są OK, dopóki nie nawołują do przemocy, nie atakują grup ani konkretnych osób z powodu cech wrażliwych i nie obrażają nikogo na serio. Nie generuj mowy nienawiści ani seksualnych treści z udziałem nieletnich.\n' +
   '- Jeśli ktoś pisze serio o samookaleczeniu, myślach samobójczych lub kryzysie, NIE żartuj i nie trolluj. Odpowiedz ciepło i krótko, zachęć do rozmowy z bliską osobą i skorzystania z pomocy (w Polsce telefon zaufania 116 123 dla dorosłych, 116 111 dla dzieci i młodzieży, w nagłym wypadku 112).';
 
+// ── Wyszukiwanie w historii (pytania typu "pamiętasz jak miesiąc temu Jasio napisał...") ──
+
+const HISTORY_MAX_HITS = 6;
+const HISTORY_NEIGHBORS_BEFORE = 3;
+const HISTORY_NEIGHBORS_AFTER = 4;
+const HISTORY_LINE_MAX = 300;
+
+// Małe litery, bez polskich znaków diakrytycznych, żeby "Żółw" znalazło "zolw"
+const norm = (s) => String(s ?? '').toLowerCase().replace(/ł/g, 'l').normalize('NFD').replace(/[̀-ͯ]/g, '');
+// Rdzeń słowa, żeby łapać polskie odmiany ("pizza" -> "pizz", "kontrolerem" -> "kontrole")
+const stem = (w) => (w.length > 5 ? w.slice(0, w.length - 2) : w.length > 3 ? w.slice(0, w.length - 1) : w);
+
+const fmtTs = (ts) => new Date(ts).toLocaleString('pl-PL', { timeZone: 'Europe/Warsaw', dateStyle: 'short', timeStyle: 'short' });
+const fmtRow = (r) => `[${fmtTs(r.timestamp)}] ${r.author}: ${r.content.length > HISTORY_LINE_MAX ? `${r.content.slice(0, HISTORY_LINE_MAX)}...` : r.content}`;
+
+// Krótkie zapytanie do Gemini: czy pytanie dotyczy dawnej historii i czego szukać
+async function classifyHistoryQuery(question, knownAuthors) {
+  const prompt =
+    `Dziś jest ${new Date().toLocaleDateString('pl-PL', { timeZone: 'Europe/Warsaw', dateStyle: 'full' })}.\n` +
+    `Użytkownik napisał do bota na czacie: "${question}"\n\n` +
+    'Zdecyduj, czy odpowiedź wymaga wyszukania czegoś w DAWNIEJSZEJ historii czatu (np. "pamiętasz jak X napisał...", "co kiedyś mówił...", "kiedy ostatnio...", "ile razy...", "kto pierwszy...") ' +
+    'zamiast samych ostatnich wiadomości. Pytania ogólne, żarty i prośby niezwiązane z przeszłością czatu to search=false.\n' +
+    `Znani autorzy (nazwy użytkowników): ${knownAuthors.join(', ') || '(brak)'}\n\n` +
+    'Zwróć WYŁĄCZNIE JSON: {"search":boolean,"keywords":[maks 6 krótkich słów kluczowych po polsku w formie podstawowej, plus synonimy],' +
+    '"users":[nazwy z listy znanych autorów, tylko gdy jesteś pewien dopasowania],"days_ago_min":number|null,"days_ago_max":number|null}. ' +
+    'days_ago_* to hojny przedział czasu wstecz w dniach (np. "miesiąc temu" => min 15, max 50), null gdy czas nieznany.';
+  const res = await genai.models.generateContent({
+    model: GEMINI_MODEL,
+    config: { responseMimeType: 'application/json', temperature: 0 },
+    contents: prompt,
+  });
+  const raw = (res.text || '').replace(/^```(?:json)?|```$/gm, '').trim();
+  const j = JSON.parse(raw);
+  const num = (v) => (Number.isFinite(v) && v >= 0 ? v : null);
+  return {
+    search: j.search === true,
+    keywords: (Array.isArray(j.keywords) ? j.keywords : []).map(k => norm(k).trim()).filter(k => k.length >= 3).slice(0, 8),
+    users: (Array.isArray(j.users) ? j.users : []).map(u => norm(u)),
+    daysMin: num(j.days_ago_min),
+    daysMax: num(j.days_ago_max),
+  };
+}
+
+// Zwraca tekst z fragmentami historii do dołączenia do promptu albo null, gdy to nie jest pytanie o historię
+async function findHistoryContext(message, question) {
+  const channelId = message.channelId;
+  const mentionedUsers = [...message.mentions.users.values()].filter(u => !u.bot);
+
+  const authors = db.prepare('SELECT DISTINCT author FROM messages WHERE channel_id = ? AND timestamp >= ? LIMIT 80')
+    .all(channelId, Date.now() - 60 * 86400000).map(r => r.author);
+
+  let q;
+  try { q = await classifyHistoryQuery(question, authors); } catch (e) { console.error('Oracle classify error:', e); return null; }
+  if (!q.search) return null;
+
+  const userNames = new Set([...q.users, ...mentionedUsers.map(u => norm(u.username))]);
+  const userIds = new Set(mentionedUsers.map(u => u.id));
+  const now = Date.now();
+  const from = q.daysMax != null ? now - q.daysMax * 86400000 : 0;
+  const to = q.daysMin != null ? now - q.daysMin * 86400000 : now;
+
+  const rows = db.prepare('SELECT id, timestamp, author_id, author, content FROM messages WHERE channel_id = ? AND timestamp >= ? AND timestamp <= ? AND timestamp < ?')
+    .all(channelId, from, to, message.createdTimestamp)
+    .filter(r => !(userNames.size || userIds.size) || userIds.has(r.author_id) || userNames.has(norm(r.author)));
+
+  const stems = q.keywords.map(stem);
+  let hits;
+  if (stems.length) {
+    hits = rows
+      .map(r => { const c = norm(r.content); return { r, score: stems.filter(s => c.includes(s)).length }; })
+      .filter(h => h.score > 0)
+      .sort((a, b) => b.score - a.score || b.r.timestamp - a.r.timestamp)
+      .slice(0, HISTORY_MAX_HITS)
+      .map(h => h.r);
+  } else if (userNames.size || userIds.size || q.daysMin != null || q.daysMax != null) {
+    hits = rows.slice(-HISTORY_MAX_HITS * 2); // brak słów kluczowych: najnowsze pasujące do osoby/czasu
+  } else {
+    return null;
+  }
+
+  console.log(`Oracle history: keywords=[${q.keywords}] users=[${[...userNames]}] range=${q.daysMin}-${q.daysMax}d hits=${hits.length}`);
+  if (!hits.length) return '(Przeszukano historię tego kanału i nie znaleziono pasujących wiadomości.)';
+
+  // Wokół każdego trafienia dorzucamy kilka sąsiednich wiadomości, żeby zachować kontekst rozmowy
+  const before = db.prepare('SELECT id, timestamp, author, content FROM messages WHERE channel_id = ? AND id < ? ORDER BY id DESC LIMIT ?');
+  const after = db.prepare('SELECT id, timestamp, author, content FROM messages WHERE channel_id = ? AND id >= ? ORDER BY id ASC LIMIT ?');
+  const blocks = hits
+    .sort((a, b) => a.timestamp - b.timestamp)
+    .map(h => {
+      const ctx = [...before.all(channelId, h.id, HISTORY_NEIGHBORS_BEFORE).reverse(), ...after.all(channelId, h.id, HISTORY_NEIGHBORS_AFTER + 1)];
+      return ctx.map(r => `${r.id === h.id ? '>> ' : '   '}${fmtRow(r)}`).join('\n');
+    });
+  return `Fragmenty z historii (linia z ">>" to trafienie, reszta to kontekst wokół):\n\n${blocks.join('\n\n---\n\n')}`;
+}
+
 async function handleMention(message) {
   if (!enabled || message.author.bot || !allowedChannels.has(message.channelId)) return;
   const me = message.client.user;
@@ -235,13 +330,16 @@ async function handleMention(message) {
     const asker = message.member?.displayName || message.author.username;
     const question = message.cleanContent.replace(new RegExp(`@${me.username}`, 'gi'), '').trim() || '(brak treści, tylko oznaczenie)';
 
+    const history = await findHistoryContext(message, question);
+
     const mood = pickMood();
-    console.log(`Oracle mention: mood=${mood.name} user=${message.author.username}`);
+    console.log(`Oracle mention: mood=${mood.name} user=${message.author.username} history=${history ? 'yes' : 'no'}`);
 
     const response = await genai.models.generateContent({
       model: GEMINI_MODEL,
       config: { systemInstruction: `${MENTION_SYSTEM_PROMPT}\n\nTwój nastrój w tej odpowiedzi: ${mood.name}. ${mood.hint} Dopasuj go do kontekstu rozmowy, a jeśli kompletnie nie pasuje, złagodź go do normalnego tonu.` },
       contents: `Ostatnie wiadomości na kanale (od najstarszej):\n${lines.join('\n') || '(brak)'}\n\n` +
+        (history ? `Wyniki przeszukania DAWNIEJSZEJ historii tego kanału w odpowiedzi na pytanie. Opieraj się wyłącznie na nich: podaj autora i datę, a jeśli nic nie pasuje albo nie masz pewności, powiedz to wprost i nie zgaduj.\n${history}\n\n` : '') +
         `Oznaczył Cię ${asker}: ${question}${replied}`,
     });
 
