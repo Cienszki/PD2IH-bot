@@ -9,6 +9,7 @@ const {
 } = require('discord.js');
 const oracle = require('./oracle');
 const feedback = require('./feedback');
+const donations = require('./donations');
 
 const client = new Client({
   // MessageContent (privileged) jest potrzebny Oracle do zapisywania treści czatu
@@ -153,7 +154,8 @@ client.once(Events.ClientReady, async () => {
   threadsToDelete = loadThreadsQueue();
   console.log(`🚀 Bot aktywny: ${client.user.tag}`);
   logEvent('BOT_START', 'SYSTEM', `tag=${client.user.tag}`);
-  const commands = [{ name: 'party', description: 'Wysyła panel party maker' }, feedback.command, oracle.command];
+  donations.start(client);
+  const commands = [{ name: 'party', description: 'Wysyła panel party maker' }, feedback.command, oracle.command, donations.command];
   await new REST({ version: '10' }).setToken(TOKEN).put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
 });
 
@@ -172,6 +174,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
   if (interaction.isChatInputCommand() && interaction.commandName === 'feedback') return feedback.handleCommand(interaction);
   if (interaction.isChatInputCommand() && interaction.commandName === 'podsumowanie') return oracle.handlePodsumowanie(interaction);
+  if (interaction.isChatInputCommand() && interaction.commandName === 'dotacje') return donations.handleCommand(interaction, logEvent).catch(e => console.error('Dotacje: błąd komendy:', e));
 
   if (interaction.isChatInputCommand() && interaction.commandName === 'party') {
     await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });

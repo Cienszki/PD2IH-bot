@@ -1,7 +1,7 @@
 {
   "name": "pd2ih",
   "version": "1.0.0",
-  "description": "PD2IH - zbiorczy bot Discord (Party Finder, Oracle, Feedback)",
+  "description": "PD2IH - zbiorczy bot Discord (Party Finder, Oracle, Feedback, Dotacje)",
   "main": "partymaker.js",
   "scripts": {
     "start": "node partymaker.js",

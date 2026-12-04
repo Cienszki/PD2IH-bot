@@ -17,6 +17,7 @@ participants.json
 dashboard_msg_id.json
 threads_to_delete.json
 chat_history.db*
+donations.db*
 feedback_counter.json
 
 # System
